@@ -4,10 +4,8 @@ use std::{
 };
 
 use fast_socks5::{
-    ReplyError, Socks5Command, SocksError,
-    client::Socks5Stream,
-    server::Socks5ServerProtocol,
-    util::target_addr::{AddrError, TargetAddr},
+    ReplyError, Socks5Command, SocksError, client::Socks5Stream, server::Socks5ServerProtocol,
+    util::target_addr::AddrError,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -24,7 +22,7 @@ use crate::{
     proxy::{
         ProxyRuntime,
         context::{OwnedRequestContext, TargetContext},
-        host::CanonicalHost,
+        target::TargetAuthority,
     },
 };
 
@@ -36,7 +34,7 @@ pub enum OutboundSock5Stream {
 
 enum Decision {
     TerminateWithError(ReplyError),
-    RedirectDestination(TargetAddr),
+    RedirectDestination(TargetAuthority),
     Continue,
 }
 
@@ -80,12 +78,12 @@ fn map_acl_decision(
                 return Ok(Decision::TerminateWithError(ReplyError::GeneralFailure));
             };
 
-            Ok(Decision::RedirectDestination(TargetAddr::Domain(
-                host,
-                // FIXME: calculation of the default port should be better and take into account
-                // the scheme.
-                target.port_u16().unwrap_or(80),
-            )))
+            // FIXME: the default port should account for the redirect scheme.
+            let port = target.port_u16().unwrap_or(80);
+            let redirect = TargetAuthority::from_host_port(&host, port)
+                .map_err(|_| SocksError::ReplyError(ReplyError::GeneralFailure))?;
+
+            Ok(Decision::RedirectDestination(redirect))
         }
 
         ACLDecision::Allow => Ok(Decision::Continue),
@@ -95,11 +93,11 @@ fn map_acl_decision(
 // TODO: better error type
 pub async fn connect_to_backend(
     backend: &KnownBackend,
-    final_address: &TargetAddr,
+    final_address: &TargetAuthority,
     rt: Arc<ProxyRuntime>,
 ) -> Result<OutboundSock5Stream, SocksError> {
     let config = fast_socks5::client::Config::default();
-    let (target_addr, target_port) = final_address.clone().into_string_and_port();
+    let (target_addr, target_port) = final_address.host_and_port();
 
     if backend.identity_aware {
         debug!("Backend is identity-aware, establishing a TLS connection to the backend first");
@@ -179,17 +177,25 @@ pub async fn serve_socks5<S: AsyncRead + Unpin + AsyncWrite>(
         initial_target: target_addr.clone().into(),
     };
 
-    let (host, port) = target_context.initial_target.clone().into_string_and_port();
+    let target = match &target_context.initial_target {
+        crate::proxy::context::TargetAddr::Domain(host, port) => {
+            TargetAuthority::from_host_port(host, *port)
+        }
+        crate::proxy::context::TargetAddr::IP(address) => {
+            TargetAuthority::from_socket_addr(*address)
+        }
+    };
 
-    let normalized_host = if let Ok(host) = CanonicalHost::parse(&host) {
-        host
-    } else {
-        error!(
-            subsystem = "proxy_errors",
-            "Hostname cannot be normalized to ASCII, terminating connection"
-        );
-        proto.reply_error(&ReplyError::ConnectionNotAllowed).await?;
-        return Err(ReplyError::ConnectionNotAllowed.into());
+    let target = match target {
+        Ok(target) => target,
+        Err(error) => {
+            error!(
+                subsystem = "proxy_errors",
+                "Hostname cannot be normalized to ASCII, terminating connection: {error}"
+            );
+            proto.reply_error(&ReplyError::ConnectionNotAllowed).await?;
+            return Err(ReplyError::ConnectionNotAllowed.into());
+        }
     };
 
     let mut ctx = ctx.as_local();
@@ -203,22 +209,23 @@ pub async fn serve_socks5<S: AsyncRead + Unpin + AsyncWrite>(
     );
     ctx.acl_ctx.insert(
         "host",
-        crate::acl::ast::ConcreteOperand::String(normalized_host.as_str()),
+        crate::acl::ast::ConcreteOperand::String(target.host.as_str()),
     );
     ctx.acl_ctx.insert(
         "tunnel.host",
-        crate::acl::ast::ConcreteOperand::String(normalized_host.as_str()),
+        crate::acl::ast::ConcreteOperand::String(target.host.as_str()),
     );
     ctx.acl_ctx.insert(
         "port",
-        crate::acl::ast::ConcreteOperand::Number(port.into()),
+        crate::acl::ast::ConcreteOperand::Number(target.port.into()),
     );
     ctx.acl_ctx.insert(
         "tunnel.port",
-        crate::acl::ast::ConcreteOperand::Number(port.into()),
+        crate::acl::ast::ConcreteOperand::Number(target.port.into()),
     );
 
-    let mut final_addr = target_addr;
+    let mut final_addr = TargetAuthority::from_target_addr(&target_context.initial_target)
+        .unwrap_or_else(|| target.clone());
 
     // TODO: enable UDP ASSOCIATE once ACL rules are evaluated on each UDP packet
     if cmd != Socks5Command::TCPConnect {
@@ -352,7 +359,7 @@ pub async fn serve_socks5<S: AsyncRead + Unpin + AsyncWrite>(
         let start = Instant::now();
         match (cmd, rt.settings.public_address) {
             (Socks5Command::TCPConnect, _) => {
-                let (host, port) = final_addr.into_string_and_port();
+                let (host, port) = final_addr.host_and_port();
                 let (stream, resolved_addr) = happy_eyeballs_connect(
                     &rt.dns,
                     &host,
