@@ -87,6 +87,13 @@ enum Decision {
     Continue,
 }
 
+fn redirect_port(target: &str, current: u16) -> u16 {
+    match target.parse::<Authority>() {
+        Ok(authority) => authority.port_u16().unwrap_or(current),
+        Err(_) => current,
+    }
+}
+
 fn map_acl_decision(
     decision: ACLDecision,
     start: Instant,
@@ -230,7 +237,7 @@ async fn handle_http_request(
         }
     };
 
-    let port = target.port;
+    let mut port = target.port;
     let mut final_address = target.to_string();
 
     debug!(subsystem = "proxy_access", final_address = %final_address,
@@ -286,12 +293,17 @@ async fn handle_http_request(
         &authority,
     )? {
         Decision::TerminateWithResponse(resp) => return Ok(resp),
-        Decision::RedirectDestination(target) => final_address = target,
+        Decision::RedirectDestination(target) => {
+            port = redirect_port(&target, port);
+            final_address = target;
+        }
         Decision::Continue => {}
     }
 
     info!(
         subsystem = "proxy_access",
+        address = %final_address,
+        port = port,
         duration_us = start.elapsed().as_micros(),
         "Request allowed by ACL",
     );
@@ -319,7 +331,10 @@ async fn handle_http_request(
             &authority,
         )? {
             Decision::TerminateWithResponse(resp) => return Ok(resp),
-            Decision::RedirectDestination(target) => final_address = target,
+            Decision::RedirectDestination(target) => {
+                port = redirect_port(&target, port);
+                final_address = target;
+            }
             _ => {}
         }
 
@@ -401,20 +416,7 @@ async fn handle_http_request(
         TunnelProtocol::Http,
     );
 
-    tokio::task::spawn(
-        async move {
-            match hyper::upgrade::on(req).await {
-                Ok(upgraded) => {
-                    let client = TokioIo::new(upgraded);
-                    if let Err(error) = serve_passthrough(&tunnel_ctx, client, stream).await {
-                        error!(subsystem = "proxy_errors", "CONNECT tunnel error: {error}");
-                    }
-                }
-                Err(e) => error!(subsystem = "proxy_errors", "CONNECT upgrade error: {}", e),
-            }
-        }
-        .in_current_span(),
-    );
+    spawn_tunnel(req, tunnel_ctx, stream);
 
     // Connection: keep-alive is
     // - the default for HTTP/1.1
@@ -503,6 +505,23 @@ async fn connect_to_http_backends(
         Some(Err(resp)) => Some(Err(resp)),
         None => None,
     }
+}
+
+fn spawn_tunnel(req: Request<Incoming>, tunnel_ctx: TunnelContext, stream: OutboundStream) {
+    tokio::task::spawn(
+        async move {
+            match hyper::upgrade::on(req).await {
+                Ok(upgraded) => {
+                    let client = TokioIo::new(upgraded);
+                    if let Err(error) = serve_passthrough(&tunnel_ctx, client, stream).await {
+                        error!(subsystem = "proxy_errors", "CONNECT tunnel error: {error}");
+                    }
+                }
+                Err(e) => error!(subsystem = "proxy_errors", "CONNECT upgrade error: {}", e),
+            }
+        }
+        .in_current_span(),
+    );
 }
 
 fn empty_body() -> BoxBody<Bytes, hyper::Error> {
@@ -669,6 +688,16 @@ mod tests {
             parse_connect_target(&uri("https://example.com:443/")),
             Err(ConnectTargetError::AbsoluteForm)
         ));
+    }
+
+    #[test]
+    fn redirect_with_explicit_port_overrides_connect_port() {
+        assert_eq!(redirect_port("redirected.example.com:8443", 443), 8443);
+    }
+
+    #[test]
+    fn redirect_without_port_keeps_connect_port() {
+        assert_eq!(redirect_port("redirected.example.com", 443), 443);
     }
 
     #[test]
