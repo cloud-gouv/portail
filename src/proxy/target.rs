@@ -41,6 +41,19 @@ impl TargetAuthority {
         })
     }
 
+    pub fn from_target_addr(target: &crate::proxy::context::TargetAddr) -> Option<Self> {
+        match target {
+            crate::proxy::context::TargetAddr::Domain(host, port) => {
+                Self::from_host_port(host, *port).ok()
+            }
+            crate::proxy::context::TargetAddr::IP(address) => Self::from_socket_addr(*address).ok(),
+        }
+    }
+
+    pub fn host_and_port(&self) -> (String, u16) {
+        (self.host.as_str().to_owned(), self.port)
+    }
+
     pub fn from_socket_addr(address: SocketAddr) -> Result<Self, TargetAuthorityError> {
         let host = match address {
             SocketAddr::V4(address) => address.ip().to_string(),
