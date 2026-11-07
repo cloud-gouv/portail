@@ -113,6 +113,11 @@ impl Serialize for BackendSettings {
 pub struct ListenSettings {
     /// The CA used to validate inbound client authentication via client certs
     pub cacert_file: Option<PathBuf>,
+    /// Reject a connection when its client certificate cannot be parsed into
+    /// `tunnel.client.cert.*`. Defaults to off: the connection proceeds without
+    /// identity fields and a warning is logged.
+    #[serde(default)]
+    pub require_peer_identity: bool,
     /// The TLS key material to present server facing TLS certificates
     pub tls_privkey: Option<PathBuf>,
     pub tls_chain: Option<PathBuf>,

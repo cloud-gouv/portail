@@ -117,6 +117,7 @@ Omit the entire section for plain-text local connections.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `cacert-file` | `path` | none | CA certificate used to validate client certificates (mTLS) |
+| `require-peer-identity` | `bool` | `false` | Reject connections whose client certificate cannot be parsed into ACL fields |
 | `tls-privkey` | `path` | none | Server private key for TLS |
 | `tls-chain` | `path` | none | Server certificate chain presented to connecting clients |
 

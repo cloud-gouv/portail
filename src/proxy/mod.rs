@@ -23,6 +23,7 @@ use crate::{
     events::event_type,
     proxy::{
         context::OwnedRequestContext,
+        identity::{IdentityError, PeerIdentity},
         protocols::{DetectedProtocol, HttpVersion},
     },
     rpc::fr_gouv_portail_control::Event,
@@ -193,6 +194,61 @@ async fn build_tls_acceptor(
     }
 }
 
+/// NOTE: every field is populated to allow ACL to test things and not have a
+/// missing variable error.
+fn insert_peer_identity(
+    stream: &tokio_rustls::server::TlsStream<TcpStream>,
+    ctx: &mut OwnedRequestContext,
+) -> Result<(), IdentityError> {
+    let Some(certificates) = stream.get_ref().1.peer_certificates() else {
+        return Ok(());
+    };
+    let Some(leaf) = certificates.first() else {
+        return Ok(());
+    };
+
+    let identity = PeerIdentity::from_der(leaf.as_ref())?;
+
+    ctx.acl_ctx.insert(
+        "tunnel.client.cert.subject_cn".into(),
+        OwnedConcreteOperand::String(identity.subject_cn.unwrap_or_default()),
+    );
+    ctx.acl_ctx.insert(
+        "tunnel.client.cert.issuer_cn".into(),
+        OwnedConcreteOperand::String(identity.issuer_cn.unwrap_or_default()),
+    );
+    ctx.acl_ctx.insert(
+        "tunnel.client.cert.serial".into(),
+        OwnedConcreteOperand::String(identity.serial),
+    );
+    ctx.acl_ctx.insert(
+        "tunnel.client.cert.not_before".into(),
+        OwnedConcreteOperand::Number(identity.not_before),
+    );
+    ctx.acl_ctx.insert(
+        "tunnel.client.cert.not_after".into(),
+        OwnedConcreteOperand::Number(identity.not_after),
+    );
+    ctx.acl_ctx.insert(
+        "tunnel.client.cert.san_dns".into(),
+        OwnedConcreteOperand::Set(identity.san_dns),
+    );
+    ctx.acl_ctx.insert(
+        "tunnel.client.cert.san_uri".into(),
+        OwnedConcreteOperand::Set(identity.san_uri),
+    );
+    ctx.acl_ctx.insert(
+        "tunnel.client.cert.san_email".into(),
+        OwnedConcreteOperand::Set(identity.san_email),
+    );
+    ctx.acl_ctx.insert(
+        "tunnel.client.cert.san_ip".into(),
+        OwnedConcreteOperand::Set(identity.san_ip),
+    );
+
+    Ok(())
+}
+
 #[tracing::instrument(skip_all, fields(trace_id = %ctx.trace_id, client_address = %ctx.client_address, subsystem = "proxy_access"))]
 pub async fn accept_client(
     rt: Arc<ProxyRuntime>,
@@ -233,9 +289,40 @@ pub async fn accept_client(
                                     "client.auth".into(),
                                     OwnedConcreteOperand::String("tls".into()),
                                 );
+                                let peer_present = tls_stream
+                                    .get_ref()
+                                    .1
+                                    .peer_certificates()
+                                    .is_some_and(|certificates| !certificates.is_empty());
+                                ctx.acl_ctx.insert(
+                                    "tunnel.client.auth".into(),
+                                    OwnedConcreteOperand::String(
+                                        if peer_present { "mtls" } else { "none" }.into(),
+                                    ),
+                                );
 
-                                // TODO: extract peer certificate identity information and add it
-                                // to the context.
+                                if peer_present
+                                    && let Err(error) = insert_peer_identity(&tls_stream, &mut ctx)
+                                {
+                                    let require = {
+                                        let state = rt.state.read().await;
+                                        state.require_peer_identity
+                                    };
+
+                                    if require {
+                                        error!(
+                                            subsystem = "proxy_errors",
+                                            "Cannot parse peer certificate identity and the listener requires it: {error}"
+                                        );
+                                        return;
+                                    }
+
+                                    warn!(
+                                        subsystem = "proxy_errors",
+                                        "Cannot parse peer certificate identity: {error}"
+                                    );
+                                }
+
                                 if let Err(e) = serve_authenticated_proxy(
                                     rt,
                                     ctx,
