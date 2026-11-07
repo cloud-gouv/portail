@@ -28,6 +28,8 @@ pub struct State {
     pub acl_rules: crate::acl::ACLRules,
     /// Trust anchors for inbound client certificates on the listener.
     pub listener_client_roots: Option<Arc<tokio_rustls::rustls::RootCertStore>>,
+    /// Whether the listener requires parseable client certificate identity.
+    pub require_peer_identity: bool,
     /// Trust anchors for outbound backend TLS connections.
     pub backend_roots: Option<Arc<tokio_rustls::rustls::RootCertStore>>,
     pub server_certificates: Option<ServerCertificates<'static>>,
@@ -191,6 +193,10 @@ pub fn init(settings: &Settings) -> Result<State, InitError> {
                 .ok_or(InitError::MissingACLFile)?,
             settings,
         )?,
+        require_peer_identity: settings
+            .listener
+            .as_ref()
+            .is_some_and(|listener| listener.require_peer_identity),
         listener_client_roots: None,
         backend_roots: None,
         client_cert_resolver: None,

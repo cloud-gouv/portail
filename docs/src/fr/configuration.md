@@ -117,6 +117,7 @@ Omettre la section entière pour des connexions locales en clair.
 | Clé | Type | Défaut | Description |
 |-----|------|--------|-------------|
 | `cacert-file` | `path` | aucun | Certificat CA utilisé pour valider les certificats clients (mTLS) |
+| `require-peer-identity` | `bool` | `false` | Rejette les connexions dont le certificat client ne peut pas être analysé en champs ACL |
 | `tls-privkey` | `path` | aucun | Clé privée du serveur pour TLS |
 | `tls-chain` | `path` | aucun | Chaîne de certificats du serveur présentée aux clients |
 
