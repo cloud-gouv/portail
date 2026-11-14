@@ -130,10 +130,15 @@ fn comparison(input: &mut &str) -> ModalResult<Expression> {
         .parse_next(input)?;
     let comparator = ws(comparator).parse_next(input)?;
     let rhs = match comparator {
-        Comparator::In => cut_err(parse_set_string)
-            .map(Operand::Set)
-            .context(StrContext::Label("right set of string operand"))
-            .parse_next(input)?,
+        Comparator::In => cut_err(alt((
+            parse_set_string.map(Operand::Set),
+            dotted_identifier.map(Operand::DottedIdentifier),
+            identifier
+                .verify(|name: &&str| name.parse::<i64>().is_err())
+                .map(|name: &str| Operand::Identifier(name.to_owned())),
+        )))
+        .context(StrContext::Label("right set operand"))
+        .parse_next(input)?,
         Comparator::Regex => cut_err(parse_regex)
             .map(Operand::Regex)
             .context(StrContext::Label("right regex operand"))
@@ -854,6 +859,31 @@ mod tests {
             "Expected parsing error for invalid lte operand"
         );
         assert_snapshot!("invalid_type_in_lte_operand", result.unwrap_err());
+    }
+
+    #[test]
+    fn parse_in_with_a_set_valued_variable() {
+        let mut input = r#"
+            policy san_member {
+                when "client.corp" in tunnel.client.cert.san_dns
+                action allow
+            }
+        "#;
+
+        let ast = parse_into_ast(&mut input).expect("a set-valued variable is a valid operand");
+        let _ = ast;
+    }
+
+    #[test]
+    fn parse_in_with_a_set_literal_still_works() {
+        let mut input = r#"
+            policy known_host {
+                when host in ["example.com", "example.org"]
+                action allow
+            }
+        "#;
+
+        parse_into_ast(&mut input).expect("a set literal is a valid operand");
     }
 
     #[test]
