@@ -293,6 +293,52 @@ mod tests {
             hir::{ACLHir, PolicyDefinition},
         };
 
+        fn fixture(rules: &str) -> ACLHir {
+            let ast = crate::acl::parse_into_ast(rules).expect("the fixture must parse");
+
+            crate::acl::ast_to_hir(ast, &std::collections::HashMap::new())
+                .expect("the fixture must lower")
+        }
+
+        #[test]
+        fn set_membership_against_a_certificate_san_variable() {
+            let hir = fixture(
+                r#"
+                policy member {
+                  when "client.corp" in tunnel.client.cert.san_dns
+                  action allow
+                }
+                "#,
+            );
+
+            let mut with_member = OwnedEvaluationContext::empty();
+            with_member.insert(
+                "tunnel.client.cert.san_dns".to_owned(),
+                crate::acl::ast::OwnedConcreteOperand::Set(
+                    ["client.corp".to_owned()].into_iter().collect(),
+                ),
+            );
+            assert!(matches!(
+                with_member.fork().evaluate_request(&hir).unwrap().action,
+                Action::Allow
+            ));
+
+            // The same rule with an empty set does not match, and the default is deny.
+            let mut without_member = OwnedEvaluationContext::empty();
+            without_member.insert(
+                "tunnel.client.cert.san_dns".to_owned(),
+                crate::acl::ast::OwnedConcreteOperand::Set(Default::default()),
+            );
+            assert!(matches!(
+                without_member.fork().evaluate_request(&hir).unwrap().action,
+                Action::Deny(_)
+            ));
+
+            // A variable that is absent is still an evaluation failure, not a silent no-match.
+            let absent = OwnedEvaluationContext::empty();
+            assert!(absent.fork().evaluate_request(&hir).is_err());
+        }
+
         #[test]
         fn test_policy_fail_unknown_variable() {
             let hir = ACLHir {
