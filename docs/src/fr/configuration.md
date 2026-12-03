@@ -117,10 +117,12 @@ Omettre la section entière pour des connexions locales en clair.
 | Clé | Type | Défaut | Description |
 |-----|------|--------|-------------|
 | `cacert-file` | `path` | aucun | Certificat CA utilisé pour valider les certificats clients (mTLS) |
+| `require-peer-identity` | `bool` | `false` | Rejette les connexions dont le certificat client ne peut pas être analysé en champs ACL |
 | `tls-privkey` | `path` | aucun | Clé privée du serveur pour TLS |
 | `tls-chain` | `path` | aucun | Chaîne de certificats du serveur présentée aux clients |
 
 Quand les trois sont définis, Portail exige et valide les certificats clients via mTLS.
+La CA du listener sert uniquement à l'authentification des clients entrants.
 
 ### `[escaper]` (TLS sortant)
 
@@ -129,7 +131,7 @@ Omettre la section entière pour des connexions sortantes en clair.
 
 | Clé | Type | Défaut | Description |
 |-----|------|--------|-------------|
-| `cacert-file` | `path` | aucun | Certificat CA utilisé pour valider le certificat serveur du backend |
+| `cacert-file` | `path` | aucun | Certificat CA utilisé pour valider le certificat serveur du backend. Il est distinct de la CA du listener et requis pour les backends identity-aware. |
 | `tls-privkey` | `path` | aucun | Clé privée du client pour mTLS |
 | `tls-certificate` | `path` | aucun | Certificat client présenté aux backends |
 
