@@ -6,7 +6,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use thiserror::Error;
 use x509_parser::prelude::{FromDer, GeneralName, X509Certificate};
 
-use crate::proxy::context::normalize_host_for_acl;
+use crate::proxy::host::normalize_host_for_acl;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerIdentity {
