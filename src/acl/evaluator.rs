@@ -41,7 +41,7 @@ pub struct EvaluationContext<'s> {
     // typed structures for dotted identifiers.
     /// Used to resolve variables in a `when` or `requires`.
     pub parent_variables: &'s HashMap<String, OwnedConcreteOperand>,
-    pub local_variables: HashMap<&'s str, ConcreteOperand<'s>>,
+    local_variables: HashMap<&'s str, ConcreteOperand<'s>>,
 }
 
 #[derive(Debug, Clone)]
@@ -99,10 +99,6 @@ pub enum InterpretationError<'s> {
 
 #[allow(clippy::result_large_err)]
 impl<'s> EvaluationContext<'s> {
-    pub fn insert(&mut self, key: &'s str, value: ConcreteOperand<'s>) {
-        self.local_variables.insert(key, value);
-    }
-
     pub fn resolve_variable(&self, name: &str) -> Option<ConcreteOperand<'s>> {
         self.local_variables
             .get(name)
@@ -285,13 +281,23 @@ mod tests {
         config::{BackendSettings, KnownBackend},
     };
 
+    fn owned(pairs: Vec<(&str, crate::acl::ast::OwnedConcreteOperand)>) -> OwnedEvaluationContext {
+        let mut ctx = OwnedEvaluationContext::empty();
+        for (key, value) in pairs {
+            ctx.insert(key.to_owned(), value);
+        }
+        ctx
+    }
+
     #[cfg(test)]
     mod tests {
         use crate::acl::{
-            Action, EvaluationContext, OwnedEvaluationContext,
-            ast::{Comparator, ConcreteOperand, Expression, Operand},
+            Action, OwnedEvaluationContext,
+            ast::{Comparator, Expression, Operand},
             hir::{ACLHir, PolicyDefinition},
         };
+
+        use super::owned;
 
         fn fixture(rules: &str) -> ACLHir {
             let ast = crate::acl::parse_into_ast(rules).expect("the fixture must parse");
@@ -377,11 +383,13 @@ mod tests {
                 }],
             };
 
-            let ctx = OwnedEvaluationContext::empty();
-            let mut ctx = ctx.fork();
-            ctx.insert("user", ConcreteOperand::Number(10));
+            let ctx = owned(vec![(
+                "user",
+                crate::acl::ast::OwnedConcreteOperand::Number(10),
+            )]);
+            let local = ctx.fork();
 
-            let assessment = ctx.evaluate_request(&hir);
+            let assessment = local.evaluate_request(&hir);
             assert!(assessment.is_err());
         }
 
@@ -401,11 +409,13 @@ mod tests {
                 }],
             };
 
-            let ctx = OwnedEvaluationContext::empty();
-            let mut ctx = ctx.fork();
-            ctx.insert("user", ConcreteOperand::String("admin"));
+            let ctx = owned(vec![(
+                "user",
+                crate::acl::ast::OwnedConcreteOperand::String("admin".to_owned()),
+            )]);
+            let local = ctx.fork();
 
-            let assessment = ctx.evaluate_request(&hir).unwrap();
+            let assessment = local.evaluate_request(&hir).unwrap();
             assert!(matches!(assessment.action, Action::Allow));
         }
 
@@ -425,19 +435,20 @@ mod tests {
                 }],
             };
 
-            let ctx = OwnedEvaluationContext::empty();
-            let mut ctx = ctx.fork();
-            ctx.insert("user", ConcreteOperand::String("user"));
+            let ctx = owned(vec![(
+                "user",
+                crate::acl::ast::OwnedConcreteOperand::String("user".to_owned()),
+            )]);
+            let local = ctx.fork();
 
-            let assessment = ctx.evaluate_request(&hir).unwrap();
+            let assessment = local.evaluate_request(&hir).unwrap();
             assert!(matches!(assessment.action, Action::Deny(_)));
         }
 
         #[test]
         fn test_in_operator() {
             use crate::acl::Action;
-            use crate::acl::EvaluationContext;
-            use crate::acl::ast::{Comparator, ConcreteOperand, Expression, Operand};
+            use crate::acl::ast::{Comparator, Expression, Operand};
             use crate::acl::hir::{ACLHir, PolicyDefinition};
 
             let hir = ACLHir {
@@ -458,15 +469,18 @@ mod tests {
                 }],
             };
 
-            let ctx = OwnedEvaluationContext::empty();
-            let mut ctx = ctx.fork();
-            ctx.insert("user", ConcreteOperand::String("alice"));
-
-            let assessment = ctx.evaluate_request(&hir).unwrap();
+            let alice = owned(vec![(
+                "user",
+                crate::acl::ast::OwnedConcreteOperand::String("alice".to_owned()),
+            )]);
+            let assessment = alice.fork().evaluate_request(&hir).unwrap();
             assert!(matches!(assessment.action, Action::Allow));
 
-            ctx.insert("user", ConcreteOperand::String("eve"));
-            let assessment = ctx.evaluate_request(&hir).unwrap();
+            let eve = owned(vec![(
+                "user",
+                crate::acl::ast::OwnedConcreteOperand::String("eve".to_owned()),
+            )]);
+            let assessment = eve.fork().evaluate_request(&hir).unwrap();
             assert!(matches!(assessment.action, Action::Deny(_)));
         }
     }
@@ -474,8 +488,7 @@ mod tests {
     #[test]
     fn test_regex_match_operator() {
         use crate::acl::Action;
-        use crate::acl::EvaluationContext;
-        use crate::acl::ast::{Comparator, ConcreteOperand, Expression, Operand};
+        use crate::acl::ast::{Comparator, Expression, Operand};
         use crate::acl::hir::{ACLHir, PolicyDefinition};
 
         let hir = ACLHir {
@@ -492,20 +505,23 @@ mod tests {
             }],
         };
 
-        let ctx = OwnedEvaluationContext::empty();
-        let mut ctx = ctx.fork();
-        ctx.insert("email", ConcreteOperand::String("user@example.com"));
-        let assessment = ctx.evaluate_request(&hir).unwrap();
+        let example = owned(vec![(
+            "email",
+            crate::acl::ast::OwnedConcreteOperand::String("user@example.com".to_owned()),
+        )]);
+        let assessment = example.fork().evaluate_request(&hir).unwrap();
         assert!(matches!(assessment.action, Action::Allow));
 
-        ctx.insert("email", ConcreteOperand::String("user@gmail.com"));
-        let assessment = ctx.evaluate_request(&hir).unwrap();
+        let gmail = owned(vec![(
+            "email",
+            crate::acl::ast::OwnedConcreteOperand::String("user@gmail.com".to_owned()),
+        )]);
+        let assessment = gmail.fork().evaluate_request(&hir).unwrap();
         assert!(matches!(assessment.action, Action::Deny(_)));
     }
 
     #[test]
     fn test_fail_close_missing_policies() {
-        use crate::acl::EvaluationContext;
         use crate::acl::hir::ACLHir;
 
         let hir = ACLHir {
@@ -514,16 +530,15 @@ mod tests {
         };
 
         let ctx = OwnedEvaluationContext::empty();
-        let mut ctx = ctx.fork();
-        let assessment = ctx.evaluate_request(&hir).unwrap();
+        let assessment = ctx.fork().evaluate_request(&hir).unwrap();
         assert!(matches!(assessment.action, Action::Deny(_)));
     }
 
     #[test]
     fn test_complex_boolean_expression() {
-        use crate::acl::ast::{Comparator, ConcreteOperand, Expression, Operand};
+        use crate::acl::Action;
+        use crate::acl::ast::{Comparator, Expression, Operand};
         use crate::acl::hir::{ACLHir, PolicyDefinition};
-        use crate::acl::{Action, EvaluationContext};
 
         let expr = Expression::Or(
             Box::new(Expression::And(
@@ -555,18 +570,28 @@ mod tests {
             }],
         };
 
-        let ctx = OwnedEvaluationContext::empty();
-        let mut ctx = ctx.fork();
-        ctx.insert("A", ConcreteOperand::Boolean(true));
-        ctx.insert("B", ConcreteOperand::Boolean(false));
-        ctx.insert("C", ConcreteOperand::Boolean(false));
+        let mut ctx = OwnedEvaluationContext::empty();
+        ctx.insert(
+            "A".to_owned(),
+            crate::acl::ast::OwnedConcreteOperand::Boolean(true),
+        );
+        ctx.insert(
+            "B".to_owned(),
+            crate::acl::ast::OwnedConcreteOperand::Boolean(false),
+        );
+        ctx.insert(
+            "C".to_owned(),
+            crate::acl::ast::OwnedConcreteOperand::Boolean(false),
+        );
 
-        let assessment = ctx.evaluate_request(&hir).unwrap();
+        let assessment = ctx.fork().evaluate_request(&hir).unwrap();
         assert!(matches!(assessment.action, Action::Allow));
 
-        ctx.insert("A", ConcreteOperand::Boolean(false));
-        ctx.insert("C", ConcreteOperand::Boolean(false));
-        let assessment = ctx.evaluate_request(&hir).unwrap();
+        ctx.insert(
+            "A".to_owned(),
+            crate::acl::ast::OwnedConcreteOperand::Boolean(false),
+        );
+        let assessment = ctx.fork().evaluate_request(&hir).unwrap();
         assert!(matches!(assessment.action, Action::Deny(_)));
     }
 

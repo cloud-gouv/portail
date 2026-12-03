@@ -1,7 +1,7 @@
 use criterion::{Criterion, criterion_group, criterion_main};
 use portail::{
     acl::{
-        ACLRules, EvaluationContext, OwnedEvaluationContext, ast::ConcreteOperand, ast_to_hir,
+        ACLRules, OwnedEvaluationContext, ast::OwnedConcreteOperand, ast_to_hir,
         parser::parse_into_ast,
     },
     config::{BackendSettings, KnownBackend, ServerName},
@@ -167,17 +167,22 @@ fn size_to_config(size: &str) -> RandomAstConfig {
 }
 
 fn eval(host: &str, rules: ACLRules) {
-    let eval_context = OwnedEvaluationContext::empty();
-    let mut eval_context = eval_context.fork();
+    let mut eval_context = OwnedEvaluationContext::empty();
 
-    eval_context.insert("host", ConcreteOperand::String(host));
-    eval_context.insert("a", ConcreteOperand::Number(4));
-    eval_context.insert("b", ConcreteOperand::Number(5));
-    eval_context.insert("c", ConcreteOperand::Number(1));
-    eval_context.insert("d", ConcreteOperand::Number(9));
-    eval_context.insert("user_authed", ConcreteOperand::Boolean(true));
+    eval_context.insert(
+        "host".to_owned(),
+        OwnedConcreteOperand::String(host.to_owned()),
+    );
+    eval_context.insert("a".to_owned(), OwnedConcreteOperand::Number(4));
+    eval_context.insert("b".to_owned(), OwnedConcreteOperand::Number(5));
+    eval_context.insert("c".to_owned(), OwnedConcreteOperand::Number(1));
+    eval_context.insert("d".to_owned(), OwnedConcreteOperand::Number(9));
+    eval_context.insert(
+        "user_authed".to_owned(),
+        OwnedConcreteOperand::Boolean(true),
+    );
 
-    eval_context.evaluate_request(&rules.hir).unwrap();
+    eval_context.fork().evaluate_request(&rules.hir).unwrap();
 }
 
 fn criterion_benchmark(c: &mut Criterion) {
