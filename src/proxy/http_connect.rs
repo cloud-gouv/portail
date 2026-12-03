@@ -1,16 +1,20 @@
 use crate::backend_routing;
 use crate::backend_routing::ACLDecision;
 use crate::backend_routing::BackendOutcome;
-use crate::config::KnownBackend;
+use crate::config::{BackendSettings, KnownBackend};
 use crate::dns::happy_eyeballs_connect;
 use crate::proxy::protocols::{ALPN_H2, ALPN_HTTP1_1};
-use crate::proxy::{context::OwnedRequestContext, target::TargetAuthority};
+use crate::proxy::{
+    context::OwnedRequestContext,
+    target::{TargetAuthority, TargetState},
+    tunnel::{TunnelContext, TunnelProtocol, serve_passthrough},
+};
 use crate::{
     proxy::{ProxyError, ProxyRuntime, client_tls},
     state::State,
 };
 use bytes::Bytes;
-use http::uri::Authority;
+use http::{Uri, uri::Authority};
 use http_body_util::{BodyExt, Empty, combinators::BoxBody};
 use hyper::{
     Method, Request, Response, StatusCode,
@@ -41,10 +45,71 @@ enum InboundHttpProtocol {
     Http2,
 }
 
+const CONNECT_DEFAULT_PORT: u16 = 443;
+
+#[derive(Debug, thiserror::Error)]
+enum ConnectTargetError {
+    #[error("The CONNECT URI has no authority")]
+    MissingAuthority,
+    #[error("The CONNECT URI uses absolute form")]
+    AbsoluteForm,
+    #[error(transparent)]
+    InvalidAuthority(#[from] crate::proxy::target::TargetAuthorityError),
+}
+
+/// The CONNECT target as written by the client, plus its canonical form.
+struct ConnectTarget {
+    authority: Authority,
+    target: TargetAuthority,
+}
+
+fn parse_connect_target(uri: &http::Uri) -> Result<ConnectTarget, ConnectTargetError> {
+    if uri.scheme().is_some() {
+        return Err(ConnectTargetError::AbsoluteForm);
+    }
+
+    let Some(authority) = uri.authority() else {
+        return Err(ConnectTargetError::MissingAuthority);
+    };
+
+    let target = TargetAuthority::parse(authority, CONNECT_DEFAULT_PORT)
+        .map_err(ConnectTargetError::from)?;
+
+    Ok(ConnectTarget {
+        authority: authority.clone(),
+        target,
+    })
+}
+
 enum Decision {
     TerminateWithResponse(Response<BoxBody<Bytes, hyper::Error>>),
-    RedirectDestination(String),
+    RedirectDestination(Uri),
     Continue,
+}
+
+/// Apply a redirect, or produce the rejection response for an unusable target.
+fn apply_or_reject(
+    state: &mut TargetState,
+    ctx: &mut OwnedRequestContext,
+    redirect: &Uri,
+) -> Result<Option<Response<BoxBody<Bytes, hyper::Error>>>, hyper::Error> {
+    match state.apply_redirect(redirect) {
+        Ok(()) => {
+            state.seed_acl_context(ctx);
+            Ok(None)
+        }
+        Err(error) => {
+            warn!(
+                subsystem = "proxy_errors",
+                redirected_to = %redirect,
+                "Rejected ACL redirect target: {error}"
+            );
+
+            let mut resp = Response::new(empty_body());
+            *resp.status_mut() = StatusCode::FORBIDDEN;
+            Ok(Some(resp))
+        }
+    }
 }
 
 fn map_acl_decision(
@@ -77,7 +142,7 @@ fn map_acl_decision(
                 duration_us = start.elapsed().as_micros(),
                 "Request redirected by ACL",
             );
-            Ok(Decision::RedirectDestination(target.to_string()))
+            Ok(Decision::RedirectDestination(target))
         }
 
         ACLDecision::Allow => Ok(Decision::Continue),
@@ -143,7 +208,7 @@ async fn handle_http_request(
     rt: Arc<ProxyRuntime>,
     inbound_protocol: InboundHttpProtocol,
 ) -> Result<Response<BoxBody<Bytes, hyper::Error>>, hyper::Error> {
-    let mut ctx = initial_ctx.as_local();
+    let mut ctx = initial_ctx;
     let start = Instant::now();
 
     if req.method() != Method::CONNECT {
@@ -158,57 +223,33 @@ async fn handle_http_request(
     }
 
     ctx.acl_ctx.insert(
-        "http.version",
-        crate::acl::ast::ConcreteOperand::String(match inbound_protocol {
-            InboundHttpProtocol::Http1 => "h1.1",
-            InboundHttpProtocol::Http2 => "h2",
-        }),
+        "http.version".to_owned(),
+        crate::acl::ast::OwnedConcreteOperand::String(
+            match inbound_protocol {
+                InboundHttpProtocol::Http1 => "h1.1",
+                InboundHttpProtocol::Http2 => "h2",
+            }
+            .to_owned(),
+        ),
     );
 
     ctx.acl_ctx.insert(
-        "proxy.protocol",
-        crate::acl::ast::ConcreteOperand::String("http"),
+        "proxy.protocol".to_owned(),
+        crate::acl::ast::OwnedConcreteOperand::String("http".to_owned()),
     );
     ctx.acl_ctx.insert(
-        "tunnel.protocol",
-        crate::acl::ast::ConcreteOperand::String("http"),
+        "tunnel.protocol".to_owned(),
+        crate::acl::ast::OwnedConcreteOperand::String("http".to_owned()),
     );
 
-    let Some(target_authority) = req.uri().authority() else {
-        debug!(
-            subsystem = "proxy_errors",
-            "Invalid authority in CONNECT URI, terminating connection"
-        );
-        let mut resp = Response::new(empty_body());
-        *resp.status_mut() = StatusCode::BAD_REQUEST;
-        return Ok(resp);
-    };
-
-    // Reject non-authority-form CONNECT targets.
-    // Absolute form (https://host:port/path) lets the client control the scheme, path and query
-    // that ACL sees. But those are not accurate. They do not constrain the actual tunnel.
-    // Per RFC 7231, §4.3.6, CONNECT targets MUST use authority-form.
-
-    if req.uri().scheme().is_some() {
-        error!(
-            subsystem = "proxy_errors",
-            uri = %req.uri(),
-            "Rejected absolute-form CONNECT target"
-        );
-        let mut resp = Response::new(empty_body());
-        *resp.status_mut() = StatusCode::BAD_REQUEST;
-        return Ok(resp);
-    }
-
-    // We decided the default port for CONNECT is 443.
-    const CONNECT_DEFAULT_PORT: u16 = 443;
-
-    let target = match TargetAuthority::parse(target_authority, CONNECT_DEFAULT_PORT) {
+    // RFC 7231 §4.3.6: CONNECT targets use authority form only.
+    let ConnectTarget { authority, target } = match parse_connect_target(req.uri()) {
         Ok(target) => target,
         Err(error) => {
             error!(
                 subsystem = "proxy_errors",
-                "Authority cannot be normalized to ASCII, terminating connection: {error}"
+                uri = %req.uri(),
+                "Rejected CONNECT target: {error}"
             );
 
             let mut resp = Response::new(empty_body());
@@ -217,44 +258,32 @@ async fn handle_http_request(
         }
     };
 
-    let port = target.port;
-    let mut final_address = target.to_string();
+    let mut state = TargetState::new(target);
 
-    debug!(subsystem = "proxy_access", final_address = %final_address,
+    debug!(subsystem = "proxy_access", address = %state.target,
         "HTTP CONNECT request");
 
-    ctx.acl_ctx.insert(
-        "host",
-        crate::acl::ast::ConcreteOperand::String(target.host.as_str()),
-    );
-    ctx.acl_ctx.insert(
-        "tunnel.host",
-        crate::acl::ast::ConcreteOperand::String(target.host.as_str()),
-    );
+    state.seed_acl_context(&mut ctx);
 
     ctx.acl_ctx.insert(
-        "port",
-        crate::acl::ast::ConcreteOperand::Number(port.into()),
+        "path".to_owned(),
+        crate::acl::ast::OwnedConcreteOperand::String(req.uri().path().to_owned()),
     );
     ctx.acl_ctx.insert(
-        "tunnel.port",
-        crate::acl::ast::ConcreteOperand::Number(port.into()),
+        "query".to_owned(),
+        crate::acl::ast::OwnedConcreteOperand::String(
+            req.uri().query().unwrap_or_default().to_owned(),
+        ),
     );
     ctx.acl_ctx.insert(
-        "path",
-        crate::acl::ast::ConcreteOperand::String(req.uri().path()),
+        "method".to_owned(),
+        crate::acl::ast::OwnedConcreteOperand::String(req.method().as_str().to_owned()),
     );
     ctx.acl_ctx.insert(
-        "query",
-        crate::acl::ast::ConcreteOperand::String(req.uri().query().unwrap_or_default()),
-    );
-    ctx.acl_ctx.insert(
-        "method",
-        crate::acl::ast::ConcreteOperand::String(req.method().as_str()),
-    );
-    ctx.acl_ctx.insert(
-        "scheme",
-        crate::acl::ast::ConcreteOperand::String(req.uri().scheme_str().unwrap_or("http")),
+        "scheme".to_owned(),
+        crate::acl::ast::OwnedConcreteOperand::String(
+            req.uri().scheme_str().unwrap_or("http").to_owned(),
+        ),
     );
 
     // TODO: how much header information should we render available?
@@ -267,28 +296,143 @@ async fn handle_http_request(
             return Ok(resp);
         }
     };
-    match map_acl_decision(
-        backend_routing::assess_request(&ctx, &acl),
-        start,
-        target_authority,
-    )? {
+    let decision = {
+        let local = ctx.as_local();
+        backend_routing::assess_request(&local, &acl)
+    };
+
+    match map_acl_decision(decision, start, &authority)? {
         Decision::TerminateWithResponse(resp) => return Ok(resp),
-        Decision::RedirectDestination(target) => final_address = target,
+        Decision::RedirectDestination(redirect) => {
+            apply_or_reject(&mut state, &mut ctx, &redirect)?;
+        }
         Decision::Continue => {}
     }
 
     info!(
         subsystem = "proxy_access",
+        address = %state.target,
+        port = state.target.port,
         duration_us = start.elapsed().as_micros(),
         "Request allowed by ACL",
     );
 
-    let mut stream: Option<OutboundStream> = None;
+    let mut stream = match connect_to_http_backends(
+        &rt,
+        &mut backends,
+        &state.target.to_string(),
+        inbound_protocol,
+    )
+    .await
+    {
+        Some(Ok(upstream)) => Some(upstream),
+        Some(Err(resp)) => return Ok(resp),
+        None => None,
+    };
+
+    if stream.is_none() {
+        // At this point, we need to re-assess if the request can go through.
+        backend_routing::mark_direct_exit(&mut ctx);
+
+        let decision = {
+            let local = ctx.as_local();
+            backend_routing::assess_request(&local, &acl)
+        };
+
+        match map_acl_decision(decision, start, &authority)? {
+            Decision::TerminateWithResponse(resp) => return Ok(resp),
+            Decision::RedirectDestination(redirect) => {
+                apply_or_reject(&mut state, &mut ctx, &redirect)?;
+            }
+            _ => {}
+        }
+
+        info!(
+            subsystem = "proxy_access",
+            duration_us = start.elapsed().as_micros(),
+            "Request allowed by ACL (direct exit context)",
+        );
+
+        debug!(
+            subsystem = "proxy_access",
+            address = %state.target,
+            duration_ms = start.elapsed().as_millis(),
+            "No backend, establishing a direct connection to the target"
+        );
+
+        let start = Instant::now();
+
+        match happy_eyeballs_connect(
+            &rt.dns,
+            state.target.host.as_str(),
+            state.target.port,
+            rt.settings.connect_timeout,
+            rt.settings.tcp_nodelay,
+        )
+        .await
+        {
+            Ok((socket, resolved_target)) => {
+                info!(
+                    subsystem = "proxy_access",
+                    address = %state.target,
+                    resolved_target = %resolved_target,
+                    duration_ms = start.elapsed().as_millis(),
+                    "Stream directly established to final address via Happy Eyeballs (local exit)"
+                );
+                stream = Some(Box::new(socket))
+            }
+            Err(err) => warn!(
+                subsystem = "proxy_errors",
+                address = %state.target,
+                duration_ms = start.elapsed().as_millis(),
+                configured_timeout_ms = rt.settings.connect_timeout.as_millis(),
+                "Direct connection via Happy Eyeballs failed: {err}",
+            ),
+        }
+    }
+
+    let Some(stream) = stream else {
+        warn!(
+            subsystem = "proxy_errors",
+            address = %state.target,
+            "No outbound stream could be established"
+        );
+
+        let mut resp = Response::new(empty_body());
+        *resp.status_mut() = StatusCode::BAD_GATEWAY;
+        return Ok(resp);
+    };
+
+    let tunnel_ctx = TunnelContext::new(
+        ctx.trace_id,
+        ctx.client_address,
+        state.target.clone(),
+        ctx.client_transport,
+        TunnelProtocol::Http,
+    );
+
+    spawn_tunnel(req, tunnel_ctx, stream);
+
+    // Connection: keep-alive is
+    // - the default for HTTP/1.1
+    // - stripped by hyper for HTTP/2 https://github.com/hyperium/hyper/blob/e13e783927d429fc03038fe512eeb4d379cf1a70/src/proto/h2/mod.rs#L43
+    let mut resp = Response::new(empty_body());
+    *resp.status_mut() = StatusCode::OK;
+
+    Ok(resp)
+}
+
+async fn connect_to_http_backends(
+    rt: &Arc<ProxyRuntime>,
+    backends: &mut Vec<BackendSettings>,
+    final_address: &str,
+    inbound_protocol: InboundHttpProtocol,
+) -> Option<Result<OutboundStream, Response<BoxBody<Bytes, hyper::Error>>>> {
     let start = Instant::now();
 
     let backend_result = backend_routing::try_backends(
-        &mut backends,
-        &final_address,
+        backends,
+        final_address,
         rt.settings.connect_timeout,
         |backend, target| {
             let state = rt.state.clone();
@@ -352,121 +496,20 @@ async fn handle_http_request(
         }).await;
 
     match backend_result {
-        Some(Ok((upstream, _backend))) => {
-            stream = Some(upstream);
-        }
-        Some(Err(resp)) => {
-            return Ok(resp);
-        }
-        None => {}
+        Some(Ok((upstream, _backend))) => Some(Ok(upstream)),
+        Some(Err(resp)) => Some(Err(resp)),
+        None => None,
     }
+}
 
-    if stream.is_none() {
-        // At this point, we need to re-assess if the request can go through.
-        backend_routing::mark_direct_exit(&mut ctx);
-
-        match map_acl_decision(
-            backend_routing::assess_request(&ctx, &acl),
-            start,
-            target_authority,
-        )? {
-            Decision::TerminateWithResponse(resp) => return Ok(resp),
-            Decision::RedirectDestination(target) => final_address = target,
-            _ => {}
-        }
-
-        info!(
-            subsystem = "proxy_access",
-            duration_us = start.elapsed().as_micros(),
-            "Request allowed by ACL (direct exit context)",
-        );
-
-        debug!(
-            subsystem = "proxy_access",
-            address = %final_address,
-            duration_ms = start.elapsed().as_millis(),
-            "No backend, establishing a direct connection to the target"
-        );
-
-        let start = Instant::now();
-        let authority: Authority = match final_address.parse() {
-            Ok(authority) => authority,
-            Err(_) => {
-                warn!(
-                    subsystem = "proxy_errors",
-                    address = %final_address,
-                    duration_ms = start.elapsed().as_millis(),
-                    "Direct connection target is an invalid authority",
-                );
-                let mut resp = Response::new(empty_body());
-                *resp.status_mut() = StatusCode::BAD_REQUEST;
-                return Ok(resp);
-            }
-        };
-
-        match happy_eyeballs_connect(
-            &rt.dns,
-            authority.host(),
-            port,
-            rt.settings.connect_timeout,
-            rt.settings.tcp_nodelay,
-        )
-        .await
-        {
-            Ok((socket, resolved_target)) => {
-                info!(
-                    subsystem = "proxy_access",
-                    address = %final_address,
-                    resolved_target = %resolved_target,
-                    duration_ms = start.elapsed().as_millis(),
-                    "Stream directly established to final address via Happy Eyeballs (local exit)"
-                );
-                stream = Some(Box::new(socket))
-            }
-            Err(err) => warn!(
-                subsystem = "proxy_errors",
-                address = %final_address,
-                duration_ms = start.elapsed().as_millis(),
-                configured_timeout_ms = rt.settings.connect_timeout.as_millis(),
-                "Direct connection via Happy Eyeballs failed: {err}",
-            ),
-        }
-    }
-
-    let Some(mut stream) = stream else {
-        warn!(
-            subsystem = "proxy_errors",
-            address = %final_address,
-            "No outbound stream could be established"
-        );
-
-        let mut resp = Response::new(empty_body());
-        *resp.status_mut() = StatusCode::BAD_GATEWAY;
-        return Ok(resp);
-    };
-
+fn spawn_tunnel(req: Request<Incoming>, tunnel_ctx: TunnelContext, stream: OutboundStream) {
     tokio::task::spawn(
         async move {
-            let start = Instant::now();
             match hyper::upgrade::on(req).await {
                 Ok(upgraded) => {
-                    let mut client = TokioIo::new(upgraded);
-                    match tokio::io::copy_bidirectional(&mut client, &mut *stream).await {
-                        Err(e) => error!(
-                            subsystem = "proxy_errors",
-                            duration_ms = start.elapsed().as_millis(),
-                            "CONNECT tunnel error: {}",
-                            e
-                        ),
-                        Ok((n_bytes_sent, n_bytes_recv)) => {
-                            info!(
-                                subsystem = "proxy_access",
-                                n_bytes_sent = %n_bytes_sent,
-                                n_bytes_recv = %n_bytes_recv,
-                                duration_ms = start.elapsed().as_millis(),
-                                "CONNECT tunnel finished successfully"
-                            );
-                        }
+                    let client = TokioIo::new(upgraded);
+                    if let Err(error) = serve_passthrough(&tunnel_ctx, client, stream).await {
+                        error!(subsystem = "proxy_errors", "CONNECT tunnel error: {error}");
                     }
                 }
                 Err(e) => error!(subsystem = "proxy_errors", "CONNECT upgrade error: {}", e),
@@ -474,14 +517,6 @@ async fn handle_http_request(
         }
         .in_current_span(),
     );
-
-    // Connection: keep-alive is
-    // - the default for HTTP/1.1
-    // - stripped by hyper for HTTP/2 https://github.com/hyperium/hyper/blob/e13e783927d429fc03038fe512eeb4d379cf1a70/src/proto/h2/mod.rs#L43
-    let mut resp = Response::new(empty_body());
-    *resp.status_mut() = StatusCode::OK;
-
-    Ok(resp)
 }
 
 fn empty_body() -> BoxBody<Bytes, hyper::Error> {
@@ -615,5 +650,46 @@ async fn connect_to_http_proxy_backend(
             .map_err(io::Error::other)?;
 
         Ok(Box::new(TokioIo::new(upgraded)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn uri(value: &str) -> http::Uri {
+        value.parse().unwrap()
+    }
+
+    #[test]
+    fn parses_authority_form_with_default_port() {
+        let ConnectTarget { target, .. } = parse_connect_target(&uri("example.com")).unwrap();
+        assert_eq!(target.host.as_str(), "example.com");
+        assert_eq!(target.port, CONNECT_DEFAULT_PORT);
+        assert!(!target.explicit_port);
+    }
+
+    #[test]
+    fn parses_authority_form_with_explicit_port() {
+        let ConnectTarget { target, .. } = parse_connect_target(&uri("example.com:8443")).unwrap();
+        assert_eq!(target.host.as_str(), "example.com");
+        assert_eq!(target.port, 8443);
+        assert!(target.explicit_port);
+    }
+
+    #[test]
+    fn rejects_absolute_form() {
+        assert!(matches!(
+            parse_connect_target(&uri("https://example.com:443/")),
+            Err(ConnectTargetError::AbsoluteForm)
+        ));
+    }
+
+    #[test]
+    fn rejects_missing_authority() {
+        assert!(matches!(
+            parse_connect_target(&uri("/")),
+            Err(ConnectTargetError::MissingAuthority)
+        ));
     }
 }

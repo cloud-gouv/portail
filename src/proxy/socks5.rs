@@ -22,7 +22,8 @@ use crate::{
     proxy::{
         ProxyRuntime,
         context::{OwnedRequestContext, TargetContext},
-        target::TargetAuthority,
+        target::{TargetAuthority, TargetState},
+        tunnel::{TunnelContext, TunnelProtocol, serve_passthrough},
     },
 };
 
@@ -126,6 +127,7 @@ pub async fn connect_to_backend(
 }
 
 pub async fn route_to_backend<S: AsyncRead + Unpin + AsyncWrite>(
+    tunnel_ctx: &TunnelContext,
     outbound_stream: OutboundSock5Stream,
     protocol: Socks5ServerProtocol<S, fast_socks5::server::states::CommandRead>,
 ) -> Result<(), SocksError> {
@@ -134,11 +136,13 @@ pub async fn route_to_backend<S: AsyncRead + Unpin + AsyncWrite>(
         .await?;
 
     match outbound_stream {
-        OutboundSock5Stream::Tls(s) => fast_socks5::server::transfer(inner, s).await,
-        OutboundSock5Stream::Plain(s) => fast_socks5::server::transfer(inner, s).await,
+        OutboundSock5Stream::Tls(stream) => serve_passthrough(tunnel_ctx, inner, stream)
+            .await
+            .map_err(SocksError::Io),
+        OutboundSock5Stream::Plain(stream) => serve_passthrough(tunnel_ctx, inner, stream)
+            .await
+            .map_err(SocksError::Io),
     }
-
-    Ok(())
 }
 
 #[tracing::instrument(skip_all, fields(trace_id = %ctx.trace_id, client_address = %ctx.client_address, subsystem = "proxy_access"))]
@@ -198,34 +202,29 @@ pub async fn serve_socks5<S: AsyncRead + Unpin + AsyncWrite>(
         }
     };
 
-    let mut ctx = ctx.as_local();
-    ctx.acl_ctx.insert(
-        "proxy.protocol",
-        crate::acl::ast::ConcreteOperand::String("socks5"),
-    );
-    ctx.acl_ctx.insert(
-        "tunnel.protocol",
-        crate::acl::ast::ConcreteOperand::String("socks5"),
-    );
-    ctx.acl_ctx.insert(
-        "host",
-        crate::acl::ast::ConcreteOperand::String(target.host.as_str()),
-    );
-    ctx.acl_ctx.insert(
-        "tunnel.host",
-        crate::acl::ast::ConcreteOperand::String(target.host.as_str()),
-    );
-    ctx.acl_ctx.insert(
-        "port",
-        crate::acl::ast::ConcreteOperand::Number(target.port.into()),
-    );
-    ctx.acl_ctx.insert(
-        "tunnel.port",
-        crate::acl::ast::ConcreteOperand::Number(target.port.into()),
+    let tunnel_ctx = TunnelContext::new(
+        ctx.trace_id,
+        ctx.client_address,
+        target.clone(),
+        ctx.client_transport,
+        TunnelProtocol::Socks5,
     );
 
-    let mut final_addr = TargetAuthority::from_target_addr(&target_context.initial_target)
-        .unwrap_or_else(|| target.clone());
+    let mut ctx = ctx;
+    ctx.acl_ctx.insert(
+        "proxy.protocol".to_owned(),
+        crate::acl::ast::OwnedConcreteOperand::String("socks5".to_owned()),
+    );
+    ctx.acl_ctx.insert(
+        "tunnel.protocol".to_owned(),
+        crate::acl::ast::OwnedConcreteOperand::String("socks5".to_owned()),
+    );
+
+    let mut state = TargetState::new(
+        TargetAuthority::from_target_addr(&target_context.initial_target)
+            .unwrap_or_else(|| target.clone()),
+    );
+    state.seed_acl_context(&mut ctx);
 
     // TODO: enable UDP ASSOCIATE once ACL rules are evaluated on each UDP packet
     if cmd != Socks5Command::TCPConnect {
@@ -240,15 +239,15 @@ pub async fn serve_socks5<S: AsyncRead + Unpin + AsyncWrite>(
 
     if cmd == Socks5Command::TCPConnect {
         ctx.acl_ctx.insert(
-            "proxy.cmd",
-            crate::acl::ast::ConcreteOperand::String("tcp_connect"),
+            "proxy.cmd".to_owned(),
+            crate::acl::ast::OwnedConcreteOperand::String("tcp_connect".to_owned()),
         );
     }
 
     if cmd == Socks5Command::UDPAssociate {
         ctx.acl_ctx.insert(
-            "proxy.cmd",
-            crate::acl::ast::ConcreteOperand::String("udp_associate"),
+            "proxy.cmd".to_owned(),
+            crate::acl::ast::OwnedConcreteOperand::String("udp_associate".to_owned()),
         );
     }
 
@@ -266,16 +265,20 @@ pub async fn serve_socks5<S: AsyncRead + Unpin + AsyncWrite>(
         }
     };
 
-    match map_acl_decision(
-        backend_routing::assess_request(&ctx, &acl),
-        start,
-        &target_context,
-    )? {
+    let decision = {
+        let local = ctx.as_local();
+        backend_routing::assess_request(&local, &acl)
+    };
+
+    match map_acl_decision(decision, start, &target_context)? {
         Decision::TerminateWithError(error) => {
             proto.reply_error(&error).await?;
             return Ok(());
         }
-        Decision::RedirectDestination(tgt_addr) => final_addr = tgt_addr,
+        Decision::RedirectDestination(tgt_addr) => {
+            state.target = tgt_addr;
+            state.seed_acl_context(&mut ctx);
+        }
         Decision::Continue => {}
     }
 
@@ -288,11 +291,11 @@ pub async fn serve_socks5<S: AsyncRead + Unpin + AsyncWrite>(
     let start = Instant::now();
     match backend_routing::try_backends(
         &mut backends,
-        &final_addr.to_string(),
+        &state.target.to_string(),
         rt.settings.connect_timeout,
         |backend, _target| {
             let rt = Arc::clone(&rt);
-            let final_addr = final_addr.clone();
+            let final_addr = state.target.clone();
             async move {
                 BackendOutcome::from_result_retry(
                     connect_to_backend(&backend, &final_addr, rt).await,
@@ -304,7 +307,7 @@ pub async fn serve_socks5<S: AsyncRead + Unpin + AsyncWrite>(
     {
         Some(Ok((stream, _backend))) => {
             let start = Instant::now();
-            route_to_backend(stream, proto).await?;
+            route_to_backend(&tunnel_ctx, stream, proto).await?;
             debug!(
                 subsystem = "proxy_access",
                 duration_ms = start.elapsed().as_millis(),
@@ -337,16 +340,21 @@ pub async fn serve_socks5<S: AsyncRead + Unpin + AsyncWrite>(
         let start = Instant::now();
 
         backend_routing::mark_direct_exit(&mut ctx);
-        match map_acl_decision(
-            backend_routing::assess_request(&ctx, &acl),
-            start,
-            &target_context,
-        )? {
+
+        let decision = {
+            let local = ctx.as_local();
+            backend_routing::assess_request(&local, &acl)
+        };
+
+        match map_acl_decision(decision, start, &target_context)? {
             Decision::TerminateWithError(error) => {
                 proto.reply_error(&error).await?;
                 return Ok(());
             }
-            Decision::RedirectDestination(tgt_addr) => final_addr = tgt_addr,
+            Decision::RedirectDestination(tgt_addr) => {
+                state.target = tgt_addr;
+                state.seed_acl_context(&mut ctx);
+            }
             Decision::Continue => {}
         }
 
@@ -359,7 +367,7 @@ pub async fn serve_socks5<S: AsyncRead + Unpin + AsyncWrite>(
         let start = Instant::now();
         match (cmd, rt.settings.public_address) {
             (Socks5Command::TCPConnect, _) => {
-                let (host, port) = final_addr.host_and_port();
+                let (host, port) = state.target.host_and_port();
                 let (stream, resolved_addr) = happy_eyeballs_connect(
                     &rt.dns,
                     &host,
@@ -405,7 +413,9 @@ pub async fn serve_socks5<S: AsyncRead + Unpin + AsyncWrite>(
                 let inner = proto
                     .reply_success(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 0))
                     .await?;
-                fast_socks5::server::transfer(inner, stream).await;
+                serve_passthrough(&tunnel_ctx, inner, stream)
+                    .await
+                    .map_err(SocksError::Io)?;
             }
 
             // TODO: enable with ACL rules evaluation
