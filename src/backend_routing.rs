@@ -6,7 +6,10 @@ use tracing::{debug, warn};
 use crate::{
     acl::{self, ACLRules},
     config::{BackendSettings, KnownBackend},
-    proxy::{ProxyRuntime, context::LocalRequestContext},
+    proxy::{
+        ProxyRuntime,
+        context::{LocalRequestContext, OwnedRequestContext},
+    },
 };
 
 #[must_use]
@@ -44,7 +47,7 @@ pub fn assess_request(ctx: &LocalRequestContext<'_>, acl: &ACLRules) -> ACLDecis
 /// so policies can distinguish local exits.
 pub async fn build_backend_chain(
     rt: &ProxyRuntime,
-    ctx: &mut LocalRequestContext<'_>,
+    ctx: &mut OwnedRequestContext,
 ) -> (Option<Vec<BackendSettings>>, ACLRules) {
     let mut backends = Vec::with_capacity(1);
 
@@ -61,7 +64,11 @@ pub async fn build_backend_chain(
         )
     };
 
-    let mut recommended_routes = match ctx.acl_ctx.evaluate_routes(&backend_specs, &acl.hir) {
+    let mut recommended_routes = match ctx
+        .as_local()
+        .acl_ctx
+        .evaluate_routes(&backend_specs, &acl.hir)
+    {
         Ok(routes) => routes,
         Err(failure) => {
             warn!(
@@ -98,8 +105,8 @@ pub async fn build_backend_chain(
     backends.reverse();
 
     ctx.acl_ctx.insert(
-        "route.local",
-        crate::acl::ast::ConcreteOperand::Boolean(backends.is_empty()),
+        "route.local".to_owned(),
+        crate::acl::ast::OwnedConcreteOperand::Boolean(backends.is_empty()),
     );
 
     (Some(backends), acl)
@@ -201,9 +208,9 @@ where
     None
 }
 
-pub fn mark_direct_exit(ctx: &mut LocalRequestContext<'_>) {
+pub fn mark_direct_exit(ctx: &mut OwnedRequestContext) {
     ctx.acl_ctx.insert(
-        "route.local",
-        crate::acl::ast::ConcreteOperand::Boolean(true),
+        "route.local".to_owned(),
+        crate::acl::ast::OwnedConcreteOperand::Boolean(true),
     );
 }
