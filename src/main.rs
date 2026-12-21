@@ -305,7 +305,12 @@ async fn main() -> Result<()> {
                 }
 
                 RpcCommands::SubscribeEvents { event_types } => {
-                    let mut stream = connection.subscribe_events(event_types).await.context("During Varlink low-level communications. Are you using same versions of Portail on both sides?")?;
+                    let mut stream = Box::pin(
+                        connection
+                            .subscribe_events(event_types)
+                            .await
+                            .context("During Varlink low-level communications. Are you using same versions of Portail on both sides?")?,
+                    );
 
                     while let Some(item) = stream.next().await {
                         match item {

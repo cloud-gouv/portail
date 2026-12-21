@@ -18,7 +18,7 @@ http = "^1"
 http-body-util = "^0.1"
 hyper = { version = "^1", features = ["server", "client", "http1", "http2"] }
 hyper-util = { version = "^0.1", features = ["tokio", "server", "http1"] }
-nix = { version = "^0.31", features = ["socket", "uio", "net", "resource", "user"] }
+nix = { version = "^0.32.0", features = ["socket", "uio", "net", "resource", "user"] }
 regex = "^1"
 serde = { version = "^1", features = ["derive"] }
 serde_json = "^1"
@@ -30,7 +30,7 @@ toml = "^1"
 tracing = "^0.1"
 tracing-subscriber = { version = "^0.3", features = ["env-filter", "json", "std"] }
 winnow = "^1"
-zlink = "^0.7"
+zlink = { version = "^0.10.0", default-features = false, features = ["tokio", "service", "proxy", "tracing"] }
 rustls-pki-types = "^1"
 uuid = { version = "^1", features = ["v4"] }
 tracing-appender = "0.2.5"
@@ -38,15 +38,15 @@ hickory-resolver = { version = "^0.26", features = ["tokio"] }
 futures = "0.3.33"
 tokio-util = "0.7.19"
 futures-util = "0.3.34"
-tokio-stream = "0.1.19"
+tokio-stream = { version = "0.1.19", features = ["sync"] }
 tr = "0.1.11"
 idna = "^1"
 x509-parser = "0.18"
 
 [dev-dependencies]
-criterion = { version = "0.8.2", features = ["html_reports"] }
-insta = "1.47.2"
-rand = "0.10.1"
+criterion = { version = "=0.8.2", features = ["html_reports"] }
+insta = "=1.48.0"
+rand = "=0.10.3"
 
 [build-dependencies]
 include-po = "0.2.1"
