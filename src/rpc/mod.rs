@@ -296,11 +296,7 @@ where
                 }
             };
 
-            if (event.event_type & filter_event_types_bitmap) == 0 {
-                return None;
-            }
-
-            Some(Ok(Reply::new(Some(event))))
+            Some(Ok(event_reply(event, filter_event_types_bitmap)?))
         });
 
         // Type erasure is required here because we have two different streams in the match arms.
@@ -314,6 +310,14 @@ where
 
         boxed_stream
     }
+}
+
+fn event_reply(event: Event, filter_event_types_bitmap: i64) -> Option<Reply<Event>> {
+    if (event.event_type & filter_event_types_bitmap) == 0 {
+        return None;
+    }
+
+    Some(Reply::new(Some(event)).set_continues(Some(true)))
 }
 
 #[derive(zlink::Service)]
