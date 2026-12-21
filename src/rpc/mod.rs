@@ -17,8 +17,8 @@ use tracing::{debug, info, level_filters::LevelFilter, warn};
 use tracing_subscriber::EnvFilter;
 use zlink::{
     Reply, Server,
-    connection::{Socket, socket::FetchPeerCredentials},
-    service,
+    connection::{PeerInfo, Socket, socket::FetchPeerCredentials},
+    interface,
 };
 
 pub mod fr_gouv_portail_control;
@@ -54,7 +54,7 @@ impl Control {
 impl Control {
     async fn check_authorization<S, I, T>(
         &self,
-        conn: &mut zlink::Connection<S>,
+        peer_info: &mut PeerInfo<'_, S>,
         authorized_groups: I,
     ) -> Result<(), ControlError>
     where
@@ -63,8 +63,8 @@ impl Control {
         I: IntoIterator<Item = T>,
         T: AsRef<str>,
     {
-        let creds = conn
-            .peer_credentials()
+        let creds = peer_info
+            .credentials()
             .await
             .map_err(|_| ControlError::PermissionDenied)?;
 
@@ -79,16 +79,16 @@ impl Control {
 
         // TODO: resolve numeric UIDs into usernames proper for better logs.
 
-        if creds.unix_user_id().is_root()
+        if creds.unix_user_id().as_raw() == 0
             || authorized_groups
                 .iter()
                 .any(|trusted| groups.contains(trusted))
         {
-            info!(user = %creds.unix_user_id(), subsystem = "rpc", "Privileged RPC allowed");
+            info!(user = %creds.unix_user_id().as_raw(), subsystem = "rpc", "Privileged RPC allowed");
             Ok(())
         } else {
             warn!(
-                user = %creds.unix_user_id(),
+                user = %creds.unix_user_id().as_raw(),
                 groups = ?groups,
                 authorized_groups = ?authorized_groups,
                 subsystem = "rpc",
@@ -100,13 +100,7 @@ impl Control {
     }
 }
 
-#[service(
-    interface = "fr.gouv.portail.Control",
-    vendor = "gouv",
-    product = env!("CARGO_PKG_NAME"),
-    version = env!("CARGO_PKG_VERSION"),
-    url = env!("CARGO_PKG_HOMEPAGE"),
-)]
+#[interface("fr.gouv.portail.Control")]
 impl<Sock> Control
 where
     Sock::ReadHalf: FetchPeerCredentials,
@@ -115,9 +109,9 @@ where
     async fn set_default_backend(
         &mut self,
         backend_id: Option<&str>,
-        #[zlink(connection)] conn: &mut zlink::Connection<Sock>,
+        #[zlink(peer_info)] mut peer_info: PeerInfo<'_, Sock>,
     ) -> Result<(), ControlError> {
-        self.check_authorization(conn, self.rt.settings.rpc.trusted_groups.iter())
+        self.check_authorization(&mut peer_info, self.rt.settings.rpc.trusted_groups.iter())
             .await?;
 
         let mut state = self.rt.state.write().await;
@@ -145,9 +139,9 @@ where
     async fn set_log_level(
         &mut self,
         level: &str,
-        #[zlink(connection)] conn: &mut zlink::Connection<Sock>,
+        #[zlink(peer_info)] mut peer_info: PeerInfo<'_, Sock>,
     ) -> Result<(), ControlError> {
-        self.check_authorization(conn, self.rt.settings.rpc.admin_groups.iter())
+        self.check_authorization(&mut peer_info, self.rt.settings.rpc.admin_groups.iter())
             .await?;
 
         let new_filter = EnvFilter::builder()
@@ -177,9 +171,9 @@ where
         &mut self,
         backend_id: &str,
         backend_spec: DynamicBackendSpec,
-        #[zlink(connection)] conn: &mut zlink::Connection<Sock>,
+        #[zlink(peer_info)] mut peer_info: PeerInfo<'_, Sock>,
     ) -> Result<(), ControlError> {
-        self.check_authorization(conn, self.rt.settings.rpc.admin_groups.iter())
+        self.check_authorization(&mut peer_info, self.rt.settings.rpc.admin_groups.iter())
             .await?;
 
         // This is not a dynamic backend, let's bail out.
@@ -281,10 +275,10 @@ where
         &mut self,
         more: bool,
         filter_event_types_bitmap: i64,
-        #[zlink(connection)] conn: &mut zlink::Connection<Sock>,
+        #[zlink(peer_info)] mut peer_info: PeerInfo<'_, Sock>,
     ) -> impl futures_util::Stream<Item = Result<Reply<Event>, ControlError>> {
         let auth_result = self
-            .check_authorization(conn, self.rt.settings.rpc.trusted_groups.iter())
+            .check_authorization(&mut peer_info, self.rt.settings.rpc.trusted_groups.iter())
             .await;
 
         let rx = self.rt.event_bus.subscribe();
@@ -322,14 +316,25 @@ where
     }
 }
 
+#[derive(zlink::Service)]
+#[zlink(
+    vendor = "gouv",
+    product = env!("CARGO_PKG_NAME"),
+    version = env!("CARGO_PKG_VERSION"),
+    url = env!("CARGO_PKG_HOMEPAGE"),
+)]
+struct ControlService(Control);
+
 /// Spawn a Varlink server to control the proxy server.
 pub async fn start(
     rt: Arc<ProxyRuntime>,
     listener: UnixListener,
     log_reload_handle: LogReloadHandle,
 ) -> anyhow::Result<()> {
-    let server: Server<zlink::tokio::unix::Listener, _> =
-        Server::new(listener.into(), Control::new(rt.clone(), log_reload_handle));
+    let server: Server<zlink::tokio::unix::Listener, _> = Server::new(
+        listener.into(),
+        ControlService(Control::new(rt.clone(), log_reload_handle)),
+    );
 
     info!("started Varlink service");
     Ok(server.run().await?)
