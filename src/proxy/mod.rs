@@ -29,6 +29,7 @@ pub mod context;
 pub mod host;
 mod http_connect;
 pub mod identity;
+mod inner_http;
 pub(crate) mod protocols;
 mod socks5;
 pub mod stream;
