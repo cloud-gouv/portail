@@ -23,7 +23,7 @@ use crate::{
         ProxyRuntime,
         context::{OwnedRequestContext, TargetContext},
         target::{TargetAuthority, TargetState},
-        tunnel::{TunnelContext, TunnelProtocol, serve_passthrough},
+        tunnel::{TunnelContext, TunnelProtocol, serve_tunnel},
     },
 };
 
@@ -127,6 +127,7 @@ pub async fn connect_to_backend(
 }
 
 pub async fn route_to_backend<S: AsyncRead + Unpin + AsyncWrite>(
+    rt: Arc<ProxyRuntime>,
     tunnel_ctx: &TunnelContext,
     outbound_stream: OutboundSock5Stream,
     protocol: Socks5ServerProtocol<S, fast_socks5::server::states::CommandRead>,
@@ -136,10 +137,10 @@ pub async fn route_to_backend<S: AsyncRead + Unpin + AsyncWrite>(
         .await?;
 
     match outbound_stream {
-        OutboundSock5Stream::Tls(stream) => serve_passthrough(tunnel_ctx, inner, stream)
+        OutboundSock5Stream::Tls(stream) => serve_tunnel(rt, tunnel_ctx, inner, stream)
             .await
             .map_err(SocksError::Io),
-        OutboundSock5Stream::Plain(stream) => serve_passthrough(tunnel_ctx, inner, stream)
+        OutboundSock5Stream::Plain(stream) => serve_tunnel(rt, tunnel_ctx, inner, stream)
             .await
             .map_err(SocksError::Io),
     }
@@ -201,14 +202,6 @@ pub async fn serve_socks5<S: AsyncRead + Unpin + AsyncWrite>(
             return Err(ReplyError::ConnectionNotAllowed.into());
         }
     };
-
-    let tunnel_ctx = TunnelContext::new(
-        ctx.trace_id,
-        ctx.client_address,
-        target.clone(),
-        ctx.client_transport,
-        TunnelProtocol::Socks5,
-    );
 
     let mut ctx = ctx;
     ctx.acl_ctx.insert(
@@ -288,6 +281,14 @@ pub async fn serve_socks5<S: AsyncRead + Unpin + AsyncWrite>(
         "SOCKS5 request allowed due to ACL"
     );
 
+    let tunnel_ctx = TunnelContext::new(
+        ctx.trace_id,
+        ctx.client_address,
+        state.target.clone(),
+        ctx.client_transport,
+        TunnelProtocol::Socks5,
+    );
+
     let start = Instant::now();
     match backend_routing::try_backends(
         &mut backends,
@@ -307,7 +308,7 @@ pub async fn serve_socks5<S: AsyncRead + Unpin + AsyncWrite>(
     {
         Some(Ok((stream, _backend))) => {
             let start = Instant::now();
-            route_to_backend(&tunnel_ctx, stream, proto).await?;
+            route_to_backend(rt.clone(), &tunnel_ctx, stream, proto).await?;
             debug!(
                 subsystem = "proxy_access",
                 duration_ms = start.elapsed().as_millis(),
@@ -413,7 +414,14 @@ pub async fn serve_socks5<S: AsyncRead + Unpin + AsyncWrite>(
                 let inner = proto
                     .reply_success(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 0))
                     .await?;
-                serve_passthrough(&tunnel_ctx, inner, stream)
+                let direct_ctx = TunnelContext::new(
+                    ctx.trace_id,
+                    ctx.client_address,
+                    state.target.clone(),
+                    ctx.client_transport,
+                    TunnelProtocol::Socks5,
+                );
+                serve_tunnel(rt.clone(), &direct_ctx, inner, stream)
                     .await
                     .map_err(SocksError::Io)?;
             }

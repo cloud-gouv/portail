@@ -7,7 +7,7 @@ use crate::proxy::protocols::{ALPN_H2, ALPN_HTTP1_1};
 use crate::proxy::{
     context::OwnedRequestContext,
     target::{TargetAuthority, TargetState},
-    tunnel::{TunnelContext, TunnelProtocol, serve_passthrough},
+    tunnel::{TunnelContext, TunnelProtocol, serve_tunnel},
 };
 use crate::{
     proxy::{ProxyError, ProxyRuntime, client_tls},
@@ -411,7 +411,7 @@ async fn handle_http_request(
         TunnelProtocol::Http,
     );
 
-    spawn_tunnel(req, tunnel_ctx, stream);
+    spawn_tunnel(rt, req, tunnel_ctx, stream);
 
     // Connection: keep-alive is
     // - the default for HTTP/1.1
@@ -502,13 +502,18 @@ async fn connect_to_http_backends(
     }
 }
 
-fn spawn_tunnel(req: Request<Incoming>, tunnel_ctx: TunnelContext, stream: OutboundStream) {
+fn spawn_tunnel(
+    rt: Arc<ProxyRuntime>,
+    req: Request<Incoming>,
+    tunnel_ctx: TunnelContext,
+    stream: OutboundStream,
+) {
     tokio::task::spawn(
         async move {
             match hyper::upgrade::on(req).await {
                 Ok(upgraded) => {
                     let client = TokioIo::new(upgraded);
-                    if let Err(error) = serve_passthrough(&tunnel_ctx, client, stream).await {
+                    if let Err(error) = serve_tunnel(rt, &tunnel_ctx, client, stream).await {
                         error!(subsystem = "proxy_errors", "CONNECT tunnel error: {error}");
                     }
                 }
