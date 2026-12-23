@@ -27,6 +27,8 @@ pub struct State {
     pub backends: HashMap<String, BackendSettings>,
     pub default_backend: Option<String>,
     pub acl_rules: crate::acl::ACLRules,
+    /// Runtime inner termination policy. Empty by default (pass-through).
+    pub termination: Arc<crate::proxy::termination::TerminationPolicy>,
     /// Trust anchors for inbound client certificates on the listener.
     pub listener_client_roots: Option<Arc<tokio_rustls::rustls::RootCertStore>>,
     /// Whether the listener requires parseable client certificate identity.
@@ -224,6 +226,7 @@ pub fn init(settings: &Settings) -> Result<State, InitError> {
     let mut state = State {
         backends: settings.backends.clone(),
         default_backend: settings.default_backend.clone(),
+        termination: Arc::new(crate::proxy::termination::TerminationPolicy::empty()),
         acl_rules: crate::acl::load_rules_from_file(
             &settings
                 .filter_acl_rules_path
@@ -288,6 +291,7 @@ mod tests {
                     policies: Vec::new(),
                 },
             },
+            termination: Arc::new(crate::proxy::termination::TerminationPolicy::empty()),
             listener_client_roots: None,
             backend_roots: None,
             require_peer_identity: false,
