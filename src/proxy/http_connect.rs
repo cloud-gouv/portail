@@ -409,6 +409,7 @@ async fn handle_http_request(
         state.target.clone(),
         ctx.client_transport,
         TunnelProtocol::Http,
+        ctx.acl_ctx.clone(),
     );
 
     spawn_tunnel(rt, req, tunnel_ctx, stream);

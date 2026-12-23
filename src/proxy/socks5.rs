@@ -126,7 +126,7 @@ pub async fn connect_to_backend(
     }
 }
 
-pub async fn route_to_backend<S: AsyncRead + Unpin + AsyncWrite>(
+pub async fn route_to_backend<S: AsyncRead + Unpin + AsyncWrite + Send + 'static>(
     rt: Arc<ProxyRuntime>,
     tunnel_ctx: &TunnelContext,
     outbound_stream: OutboundSock5Stream,
@@ -147,7 +147,7 @@ pub async fn route_to_backend<S: AsyncRead + Unpin + AsyncWrite>(
 }
 
 #[tracing::instrument(skip_all, fields(trace_id = %ctx.trace_id, client_address = %ctx.client_address, subsystem = "proxy_access"))]
-pub async fn serve_socks5<S: AsyncRead + Unpin + AsyncWrite>(
+pub async fn serve_socks5<S: AsyncRead + Unpin + AsyncWrite + Send + 'static>(
     rt: Arc<ProxyRuntime>,
     ctx: OwnedRequestContext,
     socket: S,
@@ -287,6 +287,7 @@ pub async fn serve_socks5<S: AsyncRead + Unpin + AsyncWrite>(
         state.target.clone(),
         ctx.client_transport,
         TunnelProtocol::Socks5,
+        ctx.acl_ctx.clone(),
     );
 
     let start = Instant::now();
@@ -420,6 +421,7 @@ pub async fn serve_socks5<S: AsyncRead + Unpin + AsyncWrite>(
                     state.target.clone(),
                     ctx.client_transport,
                     TunnelProtocol::Socks5,
+                    ctx.acl_ctx.clone(),
                 );
                 serve_tunnel(rt.clone(), &direct_ctx, inner, stream)
                     .await

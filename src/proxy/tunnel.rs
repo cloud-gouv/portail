@@ -10,6 +10,7 @@ use uuid::Uuid;
 use crate::proxy::{
     ProxyRuntime,
     context::ClientTransport,
+    inner_http,
     stream::PrefixedStream,
     target::TargetAuthority,
     termination::{ApplicationProtocol, InnerPayload, TerminationAction, classify_inner_payload},
@@ -39,6 +40,7 @@ pub(crate) struct TunnelContext {
     pub target: TargetAuthority,
     pub transport: ClientTransport,
     pub protocol: TunnelProtocol,
+    pub acl_ctx: crate::acl::OwnedEvaluationContext,
 }
 
 impl TunnelContext {
@@ -48,6 +50,7 @@ impl TunnelContext {
         target: TargetAuthority,
         transport: ClientTransport,
         protocol: TunnelProtocol,
+        acl_ctx: crate::acl::OwnedEvaluationContext,
     ) -> Self {
         Self {
             trace_id,
@@ -55,6 +58,7 @@ impl TunnelContext {
             target,
             transport,
             protocol,
+            acl_ctx,
         }
     }
 }
@@ -74,8 +78,8 @@ pub(crate) async fn serve_tunnel<C, O>(
     origin: O,
 ) -> io::Result<()>
 where
-    C: AsyncRead + AsyncWrite + Unpin,
-    O: AsyncRead + AsyncWrite + Unpin,
+    C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    O: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let termination = rt.state.read().await.termination.clone();
 
@@ -136,6 +140,10 @@ where
                     inner_allowed = rule.allows(protocol),
                     "Termination policy matched the inner payload"
                 );
+            }
+
+            if matches!(payload, InnerPayload::Http1) && rule.allows(ApplicationProtocol::Http) {
+                return inner_http::serve_http1(rt, ctx.clone(), client, origin, "http").await;
             }
 
             error!(
