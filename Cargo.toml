@@ -45,8 +45,8 @@ x509-parser = "0.18"
 
 [dev-dependencies]
 criterion = { version = "=0.8.2", features = ["html_reports"] }
-insta = "=1.48.0"
-rand = "=0.10.3"
+insta = "=1.49.0"
+rand = "=0.10.5"
 
 [build-dependencies]
 include-po = "0.2.1"
