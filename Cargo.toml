@@ -30,7 +30,7 @@ toml = "^1"
 tracing = "^0.1"
 tracing-subscriber = { version = "^0.3", features = ["env-filter", "json", "std"] }
 winnow = "^1"
-zlink = { version = "^0.10.0", default-features = false, features = ["tokio", "service", "proxy", "tracing"] }
+zlink = { version = "^0.11.0", default-features = false, features = ["tokio", "service", "proxy", "tracing"] }
 rustls-pki-types = "^1"
 uuid = { version = "^1", features = ["v4"] }
 tracing-appender = "0.2.5"
@@ -45,8 +45,8 @@ x509-parser = "0.18"
 
 [dev-dependencies]
 criterion = { version = "=0.8.2", features = ["html_reports"] }
-insta = "=1.48.0"
-rand = "=0.10.3"
+insta = "=1.49.0"
+rand = "=0.10.5"
 
 [build-dependencies]
 include-po = "0.2.1"
